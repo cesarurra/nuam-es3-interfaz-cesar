@@ -1,3 +1,8 @@
+// API HTTP del Mantenedor de Calificaciones Tributarias (NUAM, TIHI43).
+// Responsabilidades: sesiones y permisos por rol, aislamiento por tenantId,
+// validación de calificaciones, cálculo de factores (vía domain.js), CRUD con
+// control de versión, importación CSV y registro de cada operación en el log.
+// No usa dependencias externas: solo módulos integrados de Node.js.
 import http from "node:http";
 import crypto from "node:crypto";
 import {
@@ -9,7 +14,7 @@ import { createMemoryStore } from "./store.js";
 import { calculate, key } from "./domain.js";
 
 const COOKIE_NAME = "nuam_sid";
-const SCALE = 100000000n;
+const SCALE = 100000000n; // 10^8: 8 decimales exactos, igual que domain.js
 const COLUMNS = Array.from({ length: 30 }, (_, i) => i + 8);
 const VALID_MARKETS = new Set(["Chile", "Perú", "Colombia"]);
 
@@ -77,6 +82,10 @@ function sessionUser(user) {
   };
 }
 
+// Convierte el texto decimal recibido por HTTP a BigInt escalado 10^8
+// ("unidades"). Más estricto que domain.parseDecimal: exige texto (no número
+// JSON, que podría venir ya redondeado), sin ceros a la izquierda, máximo 18
+// dígitos enteros y 8 decimales. Con maxOne, además exige valor <= 1 (factores).
 function parseDecimalToUnits(value, label, { maxOne = false } = {}) {
   if (typeof value !== "string") {
     throw new Error(`${label} debe enviarse como texto decimal.`);
@@ -93,6 +102,7 @@ function parseDecimalToUnits(value, label, { maxOne = false } = {}) {
   return units;
 }
 
+// Inversa de parseDecimalToUnits: BigInt escalado -> texto con 8 decimales.
 function formatUnits(units) {
   const negative = units < 0n;
   const abs = negative ? -units : units;
@@ -101,6 +111,8 @@ function formatUnits(units) {
   return `${negative ? "-" : ""}${intPart}.${fracPart}`;
 }
 
+// Valida los montos 8-37 y delega el cálculo en domain.calculate. Devuelve solo
+// los factores calculados 8-33; los 34-37 son manuales y los ingresa el usuario.
 function calculateFactorsFromAmounts(rawAmounts) {
   if (!rawAmounts || typeof rawAmounts !== "object" || Array.isArray(rawAmounts)) {
     throw new Error("Debes enviar un objeto amounts válido.");
@@ -114,6 +126,14 @@ function calculateFactorsFromAmounts(rawAmounts) {
   return { total, factors: calculated, warnings };
 }
 
+// Valida una calificación antes de guardarla (POST/PUT y cada fila de CSV) y
+// devuelve los datos normalizados. Lanza Error con un mensaje para el usuario
+// si algo no cumple. Reglas del caso que aplica:
+// - montos y factores 8-37 en texto decimal; cada factor entre 0 y 1;
+// - total de montos 8-19 mayor que cero (denominador del cálculo);
+// - suma de factores 8-16 menor o igual a 1 (aquí se BLOQUEA; en
+//   domain.calculate solo se advierte).
+// No recibe tenantId: el tenant siempre se toma de la sesión, nunca del cuerpo.
 function validateRecordPayload(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new Error("Cuerpo JSON inválido.");
@@ -203,6 +223,7 @@ function validateRecordPayload(body) {
   };
 }
 
+// Divide una línea CSV respetando comillas dobles ("" es una comilla literal).
 function splitCsvLine(line, delimiter) {
   const fields = [];
   let current = "";
@@ -228,6 +249,11 @@ function splitCsvLine(line, delimiter) {
   return fields;
 }
 
+// Lee el CSV de carga masiva. Formato por fila: instrumento, ejercicio,
+// mercado, secuencia, fecha de pago, inscrito, 30 montos (8-37) y,
+// opcionalmente, 30 factores. Si no trae factores, se calculan desde los
+// montos. Detecta ";" o "," y una fila de encabezado. Cualquier fila inválida
+// rechaza el archivo completo, indicando el número de línea.
 function parseCsvRows(csvText) {
   if (typeof csvText !== "string") {
     throw new Error("Debes enviar contenido CSV en texto.");
@@ -333,6 +359,7 @@ function computeSum8To16(record) {
   return formatUnits(sumUnits);
 }
 
+// Resumen de un registro para el listado (sin montos ni factores completos).
 function toListItem(record) {
   return {
     id: record.id,
@@ -354,8 +381,23 @@ export function createApp({
 } = {}) {
   const sessions = createSessionStore();
 
+  // Registra un evento en el log de auditoría. Se llama después de la operación,
+  // en una escritura separada del registro (ver nota en src/nibaldo-store.cjs).
   async function logAudit(entry) {
     await store.appendAudit(entry);
+  }
+
+  // Deja en el log un guardado rechazado por validación. Se usa el tenant de la
+  // sesión para que el corredor vea sus propios rechazos en /api/audit.
+  async function logRejected(session, targetId, operation, error) {
+    await logAudit({
+      action: "RECORD_REJECTED",
+      actorId: session.user.id,
+      actorRole: session.user.role,
+      tenantId: session.user.tenantId,
+      targetId,
+      detail: `Guardado rechazado al ${operation}: ${error.message}`
+    });
   }
 
   async function handleRequest(req, res) {
@@ -436,6 +478,8 @@ export function createApp({
       );
     }
 
+    // Log de auditoría: el auditor ve todos los eventos; un corredor solo los
+    // de su tenant.
     if (method === "GET" && pathname === "/api/audit") {
       const allEvents = await store.listAudit();
       const visibleEvents =
@@ -445,6 +489,9 @@ export function createApp({
       return sendJson(res, 200, visibleEvents);
     }
 
+    // Carga masiva por CSV (solo corredores). Las filas con llave duplicada se
+    // omiten y se informan; el resto se guarda con el tenant de la sesión y se
+    // registra UN evento RECORD_IMPORT por archivo.
     if (method === "POST" && pathname === "/api/import") {
       if (session.user.role !== "broker") {
         await logAudit({
@@ -554,6 +601,8 @@ export function createApp({
         return sendJson(res, 400, { error: "El ejercicio debe ser un año entre 2000 y 2099." });
       }
 
+      // Aislamiento: el almacén devuelve todo, aquí se deja solo lo del tenant
+      // de la sesión y las referencias de la Bolsa (lectura para todos).
       const allRecords = await store.listRecords();
       const filtered = allRecords
         .filter((item) => item.tenantId === session.user.tenantId || item.tenantId === "BOLSA")
@@ -565,6 +614,8 @@ export function createApp({
       return sendJson(res, 200, filtered);
     }
 
+    // Cálculo sin guardar: la interfaz lo usa para mostrar factores antes de
+    // guardar. No escribe datos ni eventos en el log.
     if (method === "POST" && pathname === "/api/calculate") {
       const csrfHeader = req.headers["x-csrf-token"];
       if (!isValidCsrf(session, Array.isArray(csrfHeader) ? csrfHeader[0] : csrfHeader)) {
@@ -582,6 +633,8 @@ export function createApp({
       }
     }
 
+    // Crear calificación: rol corredor + CSRF -> validación -> llave duplicada
+    // (409) -> guardar con version 1 -> evento RECORD_CREATE en el log.
     if (method === "POST" && pathname === "/api/records") {
       if (session.user.role !== "broker") {
         await logAudit({
@@ -599,8 +652,16 @@ export function createApp({
         return sendJson(res, 403, { error: "Token CSRF inválido." });
       }
       const body = await readJsonBody(req);
+      // La validación va aparte para que un rechazo (formato, total 8–19 en cero,
+      // suma 8–16 mayor que 1, etc.) quede registrado en el log antes de responder 400.
+      let validated;
       try {
-        const validated = validateRecordPayload(body);
+        validated = validateRecordPayload(body);
+      } catch (error) {
+        await logRejected(session, null, "crear", error);
+        return sendJson(res, 400, { error: error.message });
+      }
+      try {
         const tenantId = session.user.tenantId;
         const existingRecords = await store.listRecords();
         const duplicate = existingRecords.some(
@@ -642,6 +703,9 @@ export function createApp({
       }
     }
 
+    // Operaciones sobre un registro: GET detalle, PUT actualizar, DELETE eliminar.
+    // Orden de controles: existe (404) -> rol auditor no entra (403) -> lectura
+    // propia o BOLSA -> escritura solo propia (403) -> CSRF -> versión (409).
     const matchRecord = pathname.match(/^\/api\/records\/([^/]+)$/);
     if (matchRecord) {
       const recordId = matchRecord[1];
@@ -694,6 +758,8 @@ export function createApp({
         return sendJson(res, 403, { error: "Token CSRF inválido." });
       }
 
+      // Control optimista de versión: el cliente envía la versión que leyó; si
+      // otro usuario guardó antes, no coincide y se responde 409 sin sobrescribir.
       if (method === "PUT") {
         const body = await readJsonBody(req);
         if (!body || !Number.isSafeInteger(body.version) || body.version < 1) {
@@ -710,8 +776,15 @@ export function createApp({
           });
           return sendJson(res, 409, { error: "Conflicto de versión: el registro fue modificado." });
         }
+        // Igual que en POST: el rechazo por validación se registra en el log.
+        let validated;
         try {
-          const validated = validateRecordPayload(body);
+          validated = validateRecordPayload(body);
+        } catch (error) {
+          await logRejected(session, recordId, "actualizar", error);
+          return sendJson(res, 400, { error: error.message });
+        }
+        try {
           const existingRecords = await store.listRecords();
           const duplicate = existingRecords.some(
             (existing) =>

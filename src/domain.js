@@ -4,12 +4,16 @@
  * Etapa N1: Definición de estructura, rangos de factores y llave de negocio.
  * Etapa N2: Representación decimal exacta (BigInt escalado 10^8) y validaciones.
  * Etapa N3: Motor de cálculo financiero y validación de regla suma <= 1.0.
+ *
+ * Todo valor decimal se representa como BigInt escalado por 10^8: el texto
+ * "1.5" se guarda como 150000000n. Así se evitan los errores de redondeo de
+ * los números de punto flotante (no se usa parseFloat ni Number).
  */
 
 // Rango completo de columnas tributarias según estándar DJ1948 / NUAM (30 claves)
 const FACTOR_KEYS = Array.from({ length: 30 }, (_, i) => String(i + 8)); // '8' a '37'
-const SUM_RULE_KEYS = ['8', '9', '10', '11', '12', '13', '14', '15', '16']; // Regla suma <= 1.0
-const DENOMINATOR_KEYS = Array.from({ length: 12 }, (_, i) => String(i + 8)); // '8' a '19'
+const SUM_RULE_KEYS = ['8', '9', '10', '11', '12', '13', '14', '15', '16']; // Regla suma <= 1.0 (ver calculate)
+const DENOMINATOR_KEYS = Array.from({ length: 12 }, (_, i) => String(i + 8)); // '8' a '19': suman el total (denominador)
 const MANUAL_FACTOR_KEYS = ['34', '35', '36', '37']; // Factores ingresados manualmente
 
 // Constantes de precisión financiera (8 decimales exactos sin punto flotante)
@@ -26,6 +30,13 @@ class DomainError extends Error {
 
 /**
  * Convierte un valor numérico o texto en BigInt escalado por 10^8.
+ * Ejemplo: "192770580" -> 19277058000000000n; "0,5" -> 50000000n.
+ * Vacío, null o undefined se interpretan como 0. Acepta coma o punto
+ * decimal, solo valores no negativos y como máximo 8 decimales; si no
+ * cumple, lanza DomainError (400).
+ *
+ * Nota: src/app.js tiene su propio lector (parseDecimalToUnits) con reglas
+ * más estrictas para la entrada HTTP; ambos producen la misma escala 10^8.
  */
 function parseDecimal(raw, fieldName = 'valor') {
   if (raw === null || raw === undefined || String(raw).trim() === '') {
@@ -48,6 +59,7 @@ function parseDecimal(raw, fieldName = 'valor') {
 
 /**
  * Formatea un BigInt escalado a su representación canónica de texto con 8 decimales.
+ * Ejemplo: 50000000n -> "0.50000000". Es la inversa de parseDecimal.
  */
 function formatDecimal(scaledBigInt) {
   if (typeof scaledBigInt !== 'bigint' || scaledBigInt < 0n) {
@@ -60,6 +72,7 @@ function formatDecimal(scaledBigInt) {
 
 /**
  * Valida que un factor individual esté entre 0 y 1 inclusive.
+ * Devuelve el factor como BigInt escalado.
  */
 function validateSingleFactor(raw, keyName) {
   const scaled = parseDecimal(raw, `Factor ${keyName}`);
@@ -74,8 +87,18 @@ function validateSingleFactor(raw, keyName) {
 
 /**
  * Motor de Cálculo Principal (Etapa N3)
- * Recibe un objeto de montos { '8': '192770580', ... }
- * Retorna { total, factors, sum, warnings }
+ * Recibe un objeto de montos { '8': '192770580', ... } y, opcionalmente, los
+ * factores manuales 34-37 ya ingresados.
+ * Retorna { total, factors, sum, warnings }, todo como texto con 8 decimales:
+ * - total: suma de montos 8-19 (denominador).
+ * - factors: factores 8-33 calculados como monto / total; 34-37 manuales.
+ * - sum: suma de los factores 8-16.
+ * - warnings: avisos para mostrar en la interfaz.
+ *
+ * Regla suma 8-16 <= 1: aquí SOLO se advierte (warnings), para que el usuario
+ * vea el resultado y pueda corregir. El bloqueo real ocurre al guardar, en
+ * validateRecordPayload de src/app.js, que responde 400 y deja el rechazo en
+ * el log (RECORD_REJECTED).
  */
 function calculate(amountsObj, existingManualFactors = {}) {
   if (!amountsObj || typeof amountsObj !== 'object') {
@@ -105,14 +128,18 @@ function calculate(amountsObj, existingManualFactors = {}) {
   for (let i = 8; i <= 33; i++) {
     const keyStr = String(i);
     const m = amounts[keyStr];
-    // División con redondeo half-up: (m * SCALE_FACTOR * 2n / totalScaled + 1n) / 2n
+    // División con redondeo half-up a 8 decimales, solo con enteros:
+    // se calcula el DOBLE del cociente (truncado), se suma 1 y se divide por 2.
+    // Equivale a redondear m / total a 8 decimales, subiendo cuando la parte
+    // descartada es la mitad o más. Ej.: 1/3 -> 0.33333333; 2/3 -> 0.66666667.
     const numerator = m * SCALE_FACTOR * 2n;
     const quotient = numerator / totalScaled;
     const rounded = (quotient + 1n) / 2n;
     factors[keyStr] = formatDecimal(rounded);
   }
 
-  // 4. Tratar factores 34-37 como manuales
+  // 4. Factores 34-37: no se calculan; se validan (0 a 1) si vienen y si no
+  //    quedan en cero.
   for (const k of MANUAL_FACTOR_KEYS) {
     if (existingManualFactors[k] !== undefined) {
       const validated = validateSingleFactor(existingManualFactors[k], k);
@@ -144,6 +171,9 @@ function calculate(amountsObj, existingManualFactors = {}) {
 
 /**
  * Genera la llave de negocio única para aislamiento Multi-tenant.
+ * Formato: "tenantId|año|MERCADO|INSTRUMENTO|secuencia". Como incluye el
+ * tenantId, dos corredores pueden tener una calificación con los mismos
+ * datos sin chocar; app.js la usa para detectar duplicados (409).
  */
 function key(record) {
   if (!record || !record.tenantId) {

@@ -1,13 +1,29 @@
 /**
  * Módulo de Persistencia y Almacenamiento - NUAM
  * Responsable: Nibaldo Zepeda
- * Etapa N4: Capa de persistencia, aislamiento multi-tenant y transacciones.
+ * Etapa N4: Capa de persistencia en memoria con transacciones.
+ *
+ * Este almacén NO filtra por tenantId: guarda y devuelve los datos de todos
+ * los corredores. El aislamiento multi-tenant se aplica en la API
+ * (src/app.js), que filtra por session.user.tenantId en cada consulta y
+ * operación, y en la llave de negocio (domain.key), que incluye el tenantId.
  */
 
 /**
- * Crea o inicializa una tienda de datos en memoria / archivo local para pruebas y desarrollo.
+ * Crea el almacén en memoria usado en desarrollo, pruebas y demostración.
+ *
+ * @param {object} initialData  Estado inicial: { users, records, audit }, con
+ *   users y records como objetos { id: valor } y audit como arreglo.
+ * @param {object} options
+ * @param {(state: {records: object, audit: object[]}) => void} [options.persist]
+ *   Función opcional que guarda el estado (src/store.js la usa para escribir
+ *   el archivo JSON). Si lanza un error, la transacción no se aplica.
  */
 function createStore(initialData = {}, { persist } = {}) {
+  // Usuarios de respaldo solo para usar este módulo de forma aislada. En la
+  // aplicación nunca se usan: src/store.js siempre entrega sus propios usuarios
+  // de demostración. Sus passwordHash ('...') son marcadores y no permiten
+  // iniciar sesión.
   const users = new Map(Object.entries(initialData.users || {
     'cesar@demo.local': { id: 'u1', name: 'César Urra', role: 'broker', tenantId: '96855000-1', passwordHash: '...' },
     'corredor.b@demo.local': { id: 'u2', name: 'Corredor B', role: 'broker', tenantId: '99999999-9', passwordHash: '...' },
@@ -20,7 +36,8 @@ function createStore(initialData = {}, { persist } = {}) {
   return {
     kind: 'memory-store',
     
-    // Leer estado actual de manera segura mediante callback
+    // Lectura: entrega copias de los arreglos al callback, para que quien lee
+    // no pueda modificar el estado interno por accidente.
     read(callback) {
       return callback({
         users: Array.from(users.values()),
@@ -29,7 +46,14 @@ function createStore(initialData = {}, { persist } = {}) {
       });
     },
 
-    // Ejecutar transacciones atómicas (guardar cambios y auditoría juntos)
+    // Transacción: mutatorFn trabaja sobre una copia (borrador) de registros y
+    // log. Solo si mutatorFn y persist terminan sin error, el borrador
+    // reemplaza al estado oficial; si algo falla, el estado queda intacto.
+    //
+    // Importante: cada llamada es atómica por sí sola, pero la API guarda el
+    // registro y su evento de auditoría en DOS transacciones separadas
+    // (createRecord/updateRecord/deleteRecord y luego appendAudit). Si la
+    // segunda fallara, el cambio quedaría guardado sin su evento en el log.
     transaction(mutatorFn) {
       const draftState = {
         records: new Map(records),
@@ -38,9 +62,11 @@ function createStore(initialData = {}, { persist } = {}) {
 
       try {
         const result = mutatorFn(draftState);
+        // Se persiste ANTES de aplicar en memoria: si escribir el archivo falla,
+        // no queda en memoria un estado que no se pudo guardar.
         persist?.({ records: Object.fromEntries(draftState.records), audit: draftState.audit });
         
-        // Si todo sale bien, aplicamos los cambios al estado oficial
+        // Todo salió bien: el borrador pasa a ser el estado oficial.
         records.clear();
         for (const [k, v] of draftState.records.entries()) {
           records.set(k, v);
@@ -51,13 +77,15 @@ function createStore(initialData = {}, { persist } = {}) {
 
         return result;
       } catch (err) {
-        // En caso de error, la transacción se revierte automáticamente (rollback)
+        // Rollback: no hace falta deshacer nada, porque el borrador nunca se
+        // aplicó al estado oficial. Solo se propaga el error.
         throw err;
       }
     },
 
     close() {
-      // Limpieza de recursos si aplica
+      // Sin recursos que liberar en memoria; se mantiene por compatibilidad
+      // con adaptadores que sí los tengan.
     }
   };
 }
