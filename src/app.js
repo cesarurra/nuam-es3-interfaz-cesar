@@ -252,8 +252,10 @@ function splitCsvLine(line, delimiter) {
 // Lee el CSV de carga masiva. Formato por fila: instrumento, ejercicio,
 // mercado, secuencia, fecha de pago, inscrito, 30 montos (8-37) y,
 // opcionalmente, 30 factores. Si no trae factores, se calculan desde los
-// montos. Detecta ";" o "," y una fila de encabezado. Cualquier fila inválida
-// rechaza el archivo completo, indicando el número de línea.
+// montos. Detecta ";" o "," y una fila de encabezado.
+// Validación fila por fila: devuelve { rows, errors }. Las filas válidas van en
+// rows y las inválidas en errors con su número de línea, sin detener el resto.
+// Solo un archivo vacío o sin filas de datos se rechaza completo (lanza Error).
 function parseCsvRows(csvText) {
   if (typeof csvText !== "string") {
     throw new Error("Debes enviar contenido CSV en texto.");
@@ -289,11 +291,24 @@ function parseCsvRows(csvText) {
     throw new Error("El CSV no contiene registros de datos.");
   }
 
-  return dataLines.map((line, idx) => {
+  const rows = [];
+  const errors = [];
+  dataLines.forEach((line, idx) => {
     const lineNumber = hasHeader ? idx + 2 : idx + 1;
-    const cols = splitCsvLine(line, delimiter);
+    try {
+      rows.push({ lineNumber, payload: parseCsvRecord(splitCsvLine(line, delimiter)) });
+    } catch (error) {
+      errors.push({ line: lineNumber, status: 400, error: error.message });
+    }
+  });
+  return { rows, errors };
+}
+
+// Convierte las columnas de una fila CSV en una calificación validada.
+// Lanza Error con el motivo si la fila no cumple las reglas del caso.
+function parseCsvRecord(cols) {
     if (cols.length < 6) {
-      throw new Error(`Fila ${lineNumber}: faltan columnas obligatorias.`);
+      throw new Error("Faltan columnas obligatorias.");
     }
 
     const [instrument, year, market, sequence, paymentDate, registeredRaw, ...rest] = cols;
@@ -304,7 +319,7 @@ function parseCsvRows(csvText) {
     } else if (["false", "0", "no"].includes(regNormalized)) {
       registered = false;
     } else {
-      throw new Error(`Fila ${lineNumber}: valor de inscripción inválido.`);
+      throw new Error("Valor de inscripción inválido (usa sí/no).");
     }
 
     const amounts = {};
@@ -314,7 +329,7 @@ function parseCsvRows(csvText) {
       const colNum = COLUMNS[i];
       const rawAmt = rest[i];
       if (rawAmt === undefined || rawAmt === "") {
-        throw new Error(`Fila ${lineNumber}: falta monto ${colNum}.`);
+        throw new Error(`Falta el monto de la columna ${colNum}.`);
       }
       amounts[colNum] = rawAmt;
 
@@ -335,20 +350,16 @@ function parseCsvRows(csvText) {
       }
     }
 
-    return {
-      lineNumber,
-      payload: validateRecordPayload({
-        instrument,
-        year,
-        market,
-        sequence,
-        paymentDate,
-        registered,
-        amounts,
-        factors: computedFactors
-      })
-    };
-  });
+    return validateRecordPayload({
+      instrument,
+      year,
+      market,
+      sequence,
+      paymentDate,
+      registered,
+      amounts,
+      factors: computedFactors
+    });
 }
 
 function computeSum8To16(record) {
@@ -489,9 +500,12 @@ export function createApp({
       return sendJson(res, 200, visibleEvents);
     }
 
-    // Carga masiva por CSV (solo corredores). Las filas con llave duplicada se
-    // omiten y se informan; el resto se guarda con el tenant de la sesión y se
-    // registra UN evento RECORD_IMPORT por archivo.
+    // Carga masiva por CSV (solo corredores). Cada fila se valida por separado:
+    // las válidas se guardan con el tenant de la sesión y las inválidas o con
+    // llave duplicada se informan con su número de línea, sin detener el resto.
+    // Cada archivo procesado deja UN evento RECORD_IMPORT en el log con el
+    // resumen; un archivo vacío o ilegible deja RECORD_REJECTED.
+    // Respuesta: 201 si se guardó al menos una fila; 200 si ninguna.
     if (method === "POST" && pathname === "/api/import") {
       if (session.user.role !== "broker") {
         await logAudit({
@@ -521,19 +535,20 @@ export function createApp({
         csvText = await readRawBody(req);
       }
 
-      let parsedRows;
+      let parsed;
       try {
-        parsedRows = parseCsvRows(csvText);
+        parsed = parseCsvRows(csvText);
       } catch (error) {
+        await logRejected(session, null, "importar CSV", error);
         return sendJson(res, 400, { error: error.message });
       }
 
       const tenantId = session.user.tenantId;
       const existingRecords = await store.listRecords();
       const created = [];
-      const errors = [];
+      const errors = [...parsed.errors];
 
-      for (const item of parsedRows) {
+      for (const item of parsed.rows) {
         const duplicate = existingRecords.some(
           (existing) => key(existing) === key({ ...item.payload, tenantId })
         );
@@ -560,28 +575,23 @@ export function createApp({
         created.push(record);
       }
 
-      if (created.length === 0) {
-        const firstStatus = errors[0]?.status === 409 ? 409 : 400;
-        return sendJson(res, firstStatus, {
-          error: errors[0]?.error || "No se pudo importar ninguna fila.",
-          imported: 0,
-          created: [],
-          errors
-        });
-      }
-
+      errors.sort((a, b) => a.line - b.line);
+      const total = parsed.rows.length + parsed.errors.length;
       await logAudit({
         action: "RECORD_IMPORT",
         actorId: session.user.id,
         actorRole: session.user.role,
         tenantId,
         targetId: null,
-        detail: `Importados ${created.length} registros por CSV (errores: ${errors.length}).`
+        detail: `Importación CSV: ${created.length} de ${total} filas guardadas, ${errors.length} rechazadas` +
+          (errors.length ? ` (${errors.length === 1 ? "línea" : "líneas"} ${errors.map((e) => e.line).join(", ")}).` : ".")
       });
 
-      return sendJson(res, 201, {
+      return sendJson(res, created.length > 0 ? 201 : 200, {
         imported: created.length,
-        created,
+        rejected: errors.length,
+        total,
+        created: created.map(toListItem),
         errors
       });
     }

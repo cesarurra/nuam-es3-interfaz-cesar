@@ -9,6 +9,7 @@
   <script src="/records.js" defer></script>
   <script src="/factor-form.js" defer></script>
   <script src="/operations.js" defer></script>
+  <script src="/import-csv.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -51,6 +52,18 @@
             </table>
           </div>
           <p id="records-count" class="muted record-count"></p>
+        </section>
+        <section id="csv-card" class="card csv-card" aria-labelledby="csv-title" hidden>
+          <h2 id="csv-title">Carga masiva CSV</h2>
+          <p class="muted">Importa varias calificaciones desde un archivo CSV (separado por punto y coma). Cada fila se valida por separado: las válidas se guardan y las inválidas se informan con su número de línea. La operación queda en el log de auditoría.</p>
+          <div class="csv-actions">
+            <button id="csv-example" class="button secondary" type="button">Descargar CSV de ejemplo</button>
+            <label class="csv-file">Archivo CSV<input id="csv-file" type="file" accept=".csv,text/csv"></label>
+            <button id="csv-import" class="button primary" type="button">Importar archivo</button>
+          </div>
+          <p class="muted csv-hint">El ejemplo trae 2 filas válidas y 1 con error intencional (montos en cero) para ver la validación.</p>
+          <p id="csv-status" class="connection-status" role="status" aria-live="polite" hidden></p>
+          <ul id="csv-errors" class="csv-errors" hidden></ul>
         </section>
       </section>
 

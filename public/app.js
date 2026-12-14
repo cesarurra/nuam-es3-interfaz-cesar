@@ -47,6 +47,10 @@ function showUser(user) {
   logoutButton.hidden = !user;
   form.hidden = Boolean(user);
   activeUser = user;
+  // La carga masiva solo se ofrece a corredores; el servidor igual lo verifica.
+  document.getElementById('csv-card').hidden = user?.role !== 'broker';
+  if (activeUser?.id !== lastCsvUser) resetCsv();
+  lastCsvUser = user?.id ?? null;
   if (user) loadRecords();
   else {
     factorEditor.reset();
@@ -56,6 +60,7 @@ function showUser(user) {
 }
 
 let activeUser = null;
+let lastCsvUser = null;
 let editingRecord = null;
 let pendingDelete = null;
 let writeBusy = false;
@@ -275,6 +280,61 @@ document.getElementById('confirm-delete').addEventListener('click', async () => 
   } finally {
     writeBusy = false; button.disabled = false;
     document.getElementById('cancel-delete').disabled = false; logoutButton.disabled = false;
+  }
+});
+
+// --- Carga masiva CSV ---
+const csvImporter = NuamImportCsv.createImporter(api, () => activeUser);
+
+function resetCsv() {
+  document.getElementById('csv-file').value = '';
+  document.getElementById('csv-status').hidden = true;
+  document.getElementById('csv-errors').hidden = true;
+  document.getElementById('csv-errors').replaceChildren();
+}
+
+function showCsvResult(text, errors = [], success = false) {
+  const status = document.getElementById('csv-status');
+  status.textContent = text;
+  status.classList.toggle('success', success);
+  status.hidden = false;
+  const list = document.getElementById('csv-errors');
+  list.replaceChildren(...errors.map(item => {
+    const li = document.createElement('li');
+    li.textContent = `Línea ${item.line}: ${item.error}`;
+    return li;
+  }));
+  list.hidden = errors.length === 0;
+}
+
+// Descarga un CSV de ejemplo generado en el navegador (no se envía nada).
+document.getElementById('csv-example').addEventListener('click', () => {
+  const url = URL.createObjectURL(new Blob([NuamImportCsv.exampleCsv()], { type: 'text/csv;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url; link.download = 'ejemplo-carga-masiva-nuam.csv';
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+document.getElementById('csv-import').addEventListener('click', async () => {
+  if (writeBusy) return;
+  const button = document.getElementById('csv-import');
+  const user = activeUser;
+  try {
+    const file = NuamImportCsv.validateFile(document.getElementById('csv-file').files[0]);
+    writeBusy = true; button.disabled = true; logoutButton.disabled = true;
+    button.textContent = 'Importando…';
+    const result = await csvImporter.importText(await file.text());
+    if (user !== activeUser) return;
+    showCsvResult(NuamImportCsv.summary(result), result.errors, result.imported > 0);
+    document.getElementById('csv-file').value = '';
+    document.getElementById('record-filters').reset();
+    await loadRecords();
+  } catch (error) {
+    if (user === activeUser) showCsvResult(error.message);
+  } finally {
+    writeBusy = false; button.disabled = false; logoutButton.disabled = false;
+    button.textContent = 'Importar archivo';
   }
 });
 

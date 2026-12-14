@@ -5,7 +5,7 @@
   "description": "Reconstrucción del módulo de interfaz Nuam, TIHI43, con asistencia de IA declarada",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check public/app.js && node --check public/api-client.js && node --check public/records.js && node --check public/factor-form.js && node --check public/operations.js && node --check src/server.js && node --check src/app.js && node --check src/auth.js && node --check src/store.js && node --check src/domain.js && node --check src/nibaldo-store.cjs",
+    "check": "node --check server.js && node --check public/app.js && node --check public/api-client.js && node --check public/records.js && node --check public/factor-form.js && node --check public/operations.js && node --check public/import-csv.js && node --check src/server.js && node --check src/app.js && node --check src/auth.js && node --check src/store.js && node --check src/domain.js && node --check src/nibaldo-store.cjs",
     "test": "node --test",
     "start:api": "node src/server.js"
   },

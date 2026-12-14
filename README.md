@@ -9,7 +9,7 @@ Proyecto Integrado (TIHI43), ES3.
 
 La aplicación permite a corredores consultar y filtrar calificaciones tributarias, ingresar montos y factores, solicitar su cálculo y gestionar registros.
 El flujo contempla iniciar sesión, revisar el listado, completar o editar una calificación, guardarla y dejar cada operación registrada en el log de auditoría.
-Esta rama integra la interfaz (César), la API con sesiones, permisos, CRUD, CSV y auditoría (Ignacio) y el cálculo decimal exacto y almacenamiento (Nibaldo).
+Esta rama integra la interfaz (César), la API con sesiones, permisos, CRUD, CSV y auditoría (Ignacio) y el cálculo decimal exacto y almacenamiento (Nibaldo). También permite la carga masiva de calificaciones desde un archivo CSV.
 
 ## Requisitos
 
@@ -93,7 +93,7 @@ npm run check
 
 ## Estructura del repositorio
 
-- `public/`: interfaz web, estilos y clientes de API.
+- `public/`: interfaz web, estilos y clientes de API (`import-csv.js`: carga masiva CSV).
 - `server.js`: servidor local de la interfaz y proxy de desarrollo para `/api/*`.
 - `src/`: API (`app.js`, `server.js`), sesiones y contraseñas (`auth.js`), cálculo y reglas del dominio (`domain.js`) y almacenamiento (`store.js`, `nibaldo-store.cjs`).
 - `tests/`: pruebas automatizadas de la interfaz y de la API.
@@ -103,7 +103,7 @@ npm run check
 
 - **Aritmética:** montos y factores se manejan como texto y se calculan con `BigInt` escalado a 10^8 (8 decimales exactos, sin `parseFloat`). Los factores se redondean mitad hacia arriba.
 - **Suma de factores:** se valida sobre las columnas 8–16 y no puede superar 1; el total usado como denominador del cálculo suma los montos de las columnas 8–19. Al calcular solo se advierte; al guardar se rechaza y el rechazo queda en el log.
-- **Filas inválidas en un CSV:** la API (`POST /api/import`) rechaza el archivo completo si alguna fila tiene formato o valores inválidos, indicando el número de línea; las filas con llave duplicada se omiten y se informan, y el resto se guarda. La interfaz aún no ofrece la carga de archivos.
+- **Filas inválidas en un CSV:** la carga masiva (tarjeta **Carga masiva CSV** del listado, que usa `POST /api/import`) valida fila por fila: guarda las filas válidas y rechaza solo las inválidas o con llave duplicada, informando el número de línea y el motivo de cada una. Cada archivo deja un evento `RECORD_IMPORT` en el log con el resumen. Un archivo vacío o sin filas de datos se rechaza completo. El botón **Descargar CSV de ejemplo** genera un archivo con 2 filas válidas y 1 con error intencional. Incorporado en esta entrega (Sprint 4).
 - **Llave de una calificación:** `tenantId`, ejercicio, mercado, instrumento y secuencia.
 - **Aislamiento:** cada corredor solo ve y modifica registros de su `tenantId`; las referencias Bolsa son de solo lectura para todos.
 - **Factores 34–37:** se ingresan manualmente y no se calculan con la fórmula de las columnas 8–33.
